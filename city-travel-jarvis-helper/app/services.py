@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import math
 from datetime import datetime,timedelta,timezone
 from typing import Any
 from fastapi import HTTPException
@@ -199,6 +200,8 @@ class CityService:
    elif st is not None and st>cur:up.append(x)
   return {'active':active,'next':up[0] if up else None,'later':up[1:4],'fallbacks':p.get('fallbacks',[])[:3]}
  def route_review(self,p,kind):
+  if kind=='literary':
+   return self.literary_route_review(p)
   pts=p.get('points') or [];distance=num(p.get('distance_km'))
   if not distance and len(pts)>=2:distance=sum(haversine(num(pts[i-1].get('latitude')),num(pts[i-1].get('longitude')),num(pts[i].get('latitude')),num(pts[i].get('longitude'))) for i in range(1,len(pts)))
   if distance<=0:raise ValueError('Нужна distance_km или минимум две точки с координатами')
@@ -212,8 +215,95 @@ class CityService:
   else:
    speed=num(p.get('pace_kmh'),4.7 if kind=='walking' else 4.0);duration=[round(distance/speed*60)]*2
   if kind=='photowalk' and not p.get('light_context'):warnings.append({'code':'NO_LIGHT_CONTEXT','message':'Не переданы время света/заката'})
-  if kind=='literary' and any(norm(x.get('confidence')) in {'low','hypothesis','гипотеза'} for x in pts):warnings.append({'code':'HISTORICAL_UNCERTAINTY','message':'Есть точки с низкой уверенностью'})
   return ({'route_type':kind,'distance_km':round(distance,2),'expected_duration_min':duration,'points_count':len(pts),'risks':risks,'bailout_points':p.get('bailout_points',[]),'novelty_percent':p.get('novelty_percent'),'export_ready':bool(pts and all('latitude' in x and 'longitude' in x for x in pts))},warnings,self.sources(pts))
+
+ def literary_route_review(self, payload):
+  points = payload.get('points') or []
+  if not isinstance(points, list) or any(not isinstance(point, dict) for point in points):
+   raise ValueError('Передайте точки маршрута списком объектов')
+
+  labels = {
+   'book_place': 'место из книги',
+   'probable_address': 'вероятный адрес',
+   'atmosphere': 'для атмосферы',
+  }
+  uncertain = {'low', 'hypothesis', 'гипотеза'}
+  classified_points = []
+  disputed_points = []
+  coordinates = []
+  for index, point in enumerate(points, start=1):
+   name = str(point.get('name') or '').strip() or f'Точка {index}'
+   place_type = point.get('place_type') or 'probable_address'
+   if not isinstance(place_type, str) or place_type not in labels:
+    raise ValueError(f'Укажите допустимый place_type для точки «{name}»')
+   if place_type == 'book_place' and norm(point.get('confidence')) in uncertain:
+    place_type = 'probable_address'
+   classified_points.append({**point, 'name': name, 'place_type': place_type, 'place_label': labels[place_type]})
+   if place_type == 'probable_address':
+    disputed_points.append(name)
+
+   latitude = num(point.get('latitude'), math.nan)
+   longitude = num(point.get('longitude'), math.nan)
+   if -90 <= latitude <= 90 and -180 <= longitude <= 180:
+    coordinates.append((latitude, longitude))
+
+  distance = num(payload.get('distance_km'))
+  has_coordinates = len(coordinates) == len(points) and bool(points)
+  supplied_distance = math.isfinite(distance) and distance > 0
+  if payload.get('distance_source') == 'map' and supplied_distance:
+   distance_source = 'map'
+   distance_label = 'по карте'
+  elif has_coordinates and len(points) >= 2:
+   distance = sum(haversine(*start, *end) for start, end in zip(coordinates, coordinates[1:]))
+   if distance <= 0:
+    raise ValueError('Нужны разные координаты точек или расстояние по пешеходной карте')
+   distance_source = 'coordinates'
+   distance_label = 'оценка по координатам'
+  elif supplied_distance:
+   distance_source = 'unspecified'
+   distance_label = 'источник расстояния не указан'
+  else:
+   raise ValueError('Нужны расстояние по пешеходной карте или координаты всех точек (минимум две точки)')
+
+  map_duration = num(payload.get('map_duration_min'))
+  if distance_source == 'map' and math.isfinite(map_duration) and map_duration > 0:
+   duration = round(map_duration)
+   duration_source = 'map'
+   duration_label = 'по карте'
+  else:
+   pace = num(payload.get('pace_kmh'), 4.0)
+   if not math.isfinite(pace) or pace <= 0:
+    raise ValueError('Темп ходьбы должен быть положительным числом')
+   duration = round(distance / pace * 60)
+   duration_source, duration_label = {
+    'map': ('paced_map_distance', 'оценка по темпу и расстоянию по карте'),
+    'coordinates': ('coordinates', 'оценка по координатам'),
+    'unspecified': ('paced_supplied_distance', 'оценка по темпу и указанному расстоянию'),
+   }[distance_source]
+
+  warnings = []
+  if disputed_points:
+   warnings.append({
+    'code': 'HISTORICAL_UNCERTAINTY',
+    'message': f"Спорные точки: {', '.join(disputed_points)}",
+    'points': disputed_points,
+   })
+  return ({
+   'route_type': 'literary',
+   'distance_km': round(distance, 2),
+   'distance_source': distance_source,
+   'distance_label': distance_label,
+   'expected_duration_min': [duration, duration],
+   'duration_source': duration_source,
+   'duration_label': duration_label,
+   'points_count': len(points),
+   'points': classified_points,
+   'disputed_points': disputed_points,
+   'risks': [],
+   'bailout_points': payload.get('bailout_points', []),
+   'novelty_percent': payload.get('novelty_percent'),
+   'export_ready': has_coordinates,
+  }, warnings, self.sources([payload, *points]))
 
  # WRITE
  def _plan(self,cap,p):
